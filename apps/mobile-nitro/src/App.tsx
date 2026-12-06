@@ -19,6 +19,7 @@ import { SettingsTab } from "./features/settings/SettingsTab.tsx";
 import { installIncomingShareRuntime } from "./features/sharing/incomingShareRuntime.ts";
 import { installAppShortcuts } from "./features/shortcuts/appShortcutsRuntime.ts";
 import { GlobalVoiceInputControl } from "./features/voice/GlobalVoiceInputControl.tsx";
+import { SystemUsageScreen } from "./features/system/SystemUsageScreen.tsx";
 import { UsageAccountScreen } from "./features/usage/UsageAccountScreen.tsx";
 import { UsageScreen } from "./features/usage/UsageScreen.tsx";
 import { WidgetSyncCoordinator } from "./widgets/WidgetSyncCoordinator.tsx";
@@ -41,7 +42,7 @@ import {
 } from "./navigation/rootNavigation.ts";
 import { SplitEmptyDetail } from "./navigation/SplitEmptyDetail.tsx";
 import { subscribeTabSplitLayout } from "./navigation/splitView.ts";
-import type { RootRoutes, TabRoutes, TabStackRoutes, UsageRoutes } from "./routes.ts";
+import type { RootRoutes, SystemRoutes, TabRoutes, TabStackRoutes, UsageRoutes } from "./routes.ts";
 import { beginNewChat } from "./state/newChat.ts";
 import { loadPreferences, preferencesAtom } from "./state/preferences.ts";
 import { resolveAndroidNavigationStyle } from "./state/preferences.logic.ts";
@@ -56,6 +57,7 @@ import { installComposeTab, setAlertButtonTitles, setAndroidNavigationStyle } fr
 const Tabs = createBottomTabNavigator<TabRoutes>();
 const RootStack = createStackNavigator<RootRoutes>();
 const UsageStack = createStackNavigator<UsageRoutes>();
+const SystemStack = createStackNavigator<SystemRoutes>();
 // Tab roots sit in native split navigators (collapsing to a single stack on phones and expanding
 // to sidebar + detail columns on iPad, iPhone Duo, foldables, and tablets).
 const TabStack = createSheetSplitNavigator<TabStackRoutes>();
@@ -140,11 +142,25 @@ function UsageTab() {
   );
 }
 
+function SystemTab() {
+  const m = useMessages();
+  return (
+    <SystemStack.Navigator initialRouteName="System">
+      <SystemStack.Screen
+        name="System"
+        component={SystemUsageScreen}
+        options={{ title: m(msg({ context: "navigation tab, system resource usage" })`System`) }}
+      />
+    </SystemStack.Navigator>
+  );
+}
+
 const ROUTE_FOR_TAB: Readonly<Record<NavigationTab, keyof TabRoutes>> = {
   threads: "Chats",
   pullRequests: "PullRequests",
   issues: "IssuesTab",
   usage: "UsageTab",
+  system: "SystemTab",
 };
 
 export function App() {
@@ -305,6 +321,21 @@ function TabsScreen() {
                     tabBarIcon: Platform.select({
                       ios: { sfSymbol: "chart.bar.xaxis" },
                       android: androidSymbolIcons["chart.bar.xaxis"],
+                    }),
+                  }}
+                />
+              );
+            case "system":
+              return (
+                <Tabs.Screen
+                  key="SystemTab"
+                  name="SystemTab"
+                  component={SystemTab}
+                  options={{
+                    title: m(NAVIGATION_TAB_LABELS.system),
+                    tabBarIcon: Platform.select({
+                      ios: { sfSymbol: "cpu" },
+                      android: androidSymbolIcons["cpu"],
                     }),
                   }}
                 />

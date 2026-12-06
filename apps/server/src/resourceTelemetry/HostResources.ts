@@ -7,9 +7,13 @@ import type {
   HostPressureLevel,
   HostPressureSevereSince,
   HostResourcesSnapshot,
+  HostResourcesWindowKey,
+  HostResourcesWindows,
+  HostResourcesWindowSummary,
 } from "@t3tools/contracts";
 import { CALM_HOST_PRESSURE, HOST_PRESSURE_KINDS, ThreadId } from "@t3tools/contracts";
 import * as AgentScope from "@t3tools/shared/AgentScope";
+import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cache from "effect/Cache";
 import * as Clock from "effect/Clock";
@@ -18,8 +22,10 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
@@ -277,11 +283,207 @@ export function nextPressureLevels(
 }
 
 const PRESSURE_INTERVAL = "5 seconds";
+const BACKGROUND_SAMPLE_INTERVAL = "30 seconds";
 // Sampling stops while nobody listens; after a longer gap a problem may have cleared and returned.
 const EPISODE_GAP_MS = 30_000;
 const MAX_UNREAD_PRESSURE_SAMPLES = 6;
 const HEAVIEST_AGENT_COUNT = 3;
 const CPU_SAMPLE_MAX_AGE_MS = 30_000;
+// A listening client samples every 5s. Keeping those would weigh the minutes a dashboard was open
+// six times heavier in every average than the minutes it was closed.
+const HISTORY_SAMPLE_SPACING_MS = 30_000;
+
+export interface HostResourcesHistoryPoint {
+  readonly sampledAt: number;
+  readonly cpuUtilization: number | null;
+  readonly memoryUsedRatio: number | null;
+  readonly diskUsedRatio: number | null;
+}
+
+const HOST_RESOURCES_BUCKET_COUNT = 30;
+
+const HOST_RESOURCES_WINDOW_MS = {
+  "30m": 30 * 60 * 1_000,
+  "6h": 6 * 60 * 60 * 1_000,
+  "24h": 24 * 60 * 60 * 1_000,
+} as const satisfies Record<HostResourcesWindowKey, number>;
+
+function finalizeBuckets(
+  sums: Float64Array,
+  counts: Uint32Array,
+  bucketCount: number,
+): ReadonlyArray<number | null> {
+  const buckets: Array<number | null> = Array.from({ length: bucketCount }, () => null);
+  for (let i = 0; i < bucketCount; i++) {
+    const count = counts[i] ?? 0;
+    if (count > 0) {
+      const avg = (sums[i] ?? 0) / count;
+      buckets[i] = Math.round(Math.min(1, Math.max(0, avg)) * 100);
+    }
+  }
+  return buckets;
+}
+
+function summarizeWindow(
+  history: ReadonlyArray<HostResourcesHistoryPoint>,
+  now: number,
+  windowMs: number,
+): HostResourcesWindowSummary {
+  const bucketCount = HOST_RESOURCES_BUCKET_COUNT;
+  const bucketDurationMs = windowMs / bucketCount;
+  const windowStart = now - windowMs;
+
+  let sampleCount = 0;
+  let cpuSum = 0;
+  let cpuCount = 0;
+  let cpuPeak = -Infinity;
+  let memorySum = 0;
+  let memoryCount = 0;
+  let memoryPeak = -Infinity;
+  let diskSum = 0;
+  let diskCount = 0;
+  let diskPeak = -Infinity;
+
+  const cpuBucketSums = new Float64Array(bucketCount);
+  const cpuBucketCounts = new Uint32Array(bucketCount);
+  const memoryBucketSums = new Float64Array(bucketCount);
+  const memoryBucketCounts = new Uint32Array(bucketCount);
+  const diskBucketSums = new Float64Array(bucketCount);
+  const diskBucketCounts = new Uint32Array(bucketCount);
+
+  for (const point of history) {
+    if (point.sampledAt < windowStart || point.sampledAt > now) continue;
+    sampleCount++;
+    const bucketIndex = Math.min(
+      bucketCount - 1,
+      Math.max(0, Math.floor((point.sampledAt - windowStart) / bucketDurationMs)),
+    );
+
+    if (point.cpuUtilization !== null && Number.isFinite(point.cpuUtilization)) {
+      const clamped = Math.min(1, Math.max(0, point.cpuUtilization));
+      cpuSum += clamped;
+      cpuCount++;
+      if (clamped > cpuPeak) cpuPeak = clamped;
+      cpuBucketSums[bucketIndex] = (cpuBucketSums[bucketIndex] ?? 0) + clamped;
+      cpuBucketCounts[bucketIndex] = (cpuBucketCounts[bucketIndex] ?? 0) + 1;
+    }
+
+    if (point.memoryUsedRatio !== null && Number.isFinite(point.memoryUsedRatio)) {
+      const clamped = Math.min(1, Math.max(0, point.memoryUsedRatio));
+      memorySum += clamped;
+      memoryCount++;
+      if (clamped > memoryPeak) memoryPeak = clamped;
+      memoryBucketSums[bucketIndex] = (memoryBucketSums[bucketIndex] ?? 0) + clamped;
+      memoryBucketCounts[bucketIndex] = (memoryBucketCounts[bucketIndex] ?? 0) + 1;
+    }
+
+    if (point.diskUsedRatio !== null && Number.isFinite(point.diskUsedRatio)) {
+      const clamped = Math.min(1, Math.max(0, point.diskUsedRatio));
+      diskSum += clamped;
+      diskCount++;
+      if (clamped > diskPeak) diskPeak = clamped;
+      diskBucketSums[bucketIndex] = (diskBucketSums[bucketIndex] ?? 0) + clamped;
+      diskBucketCounts[bucketIndex] = (diskBucketCounts[bucketIndex] ?? 0) + 1;
+    }
+  }
+
+  return {
+    sampleCount,
+    cpuUtilization: cpuCount > 0 ? cpuSum / cpuCount : null,
+    peakCpuUtilization: cpuCount > 0 ? cpuPeak : null,
+    memoryUsedRatio: memoryCount > 0 ? memorySum / memoryCount : null,
+    peakMemoryUsedRatio: memoryCount > 0 ? memoryPeak : null,
+    diskUsedRatio: diskCount > 0 ? diskSum / diskCount : null,
+    peakDiskUsedRatio: diskCount > 0 ? diskPeak : null,
+    bucketCount,
+    bucketDurationMs,
+    cpuBuckets: finalizeBuckets(cpuBucketSums, cpuBucketCounts, bucketCount),
+    memoryBuckets: finalizeBuckets(memoryBucketSums, memoryBucketCounts, bucketCount),
+    diskBuckets: finalizeBuckets(diskBucketSums, diskBucketCounts, bucketCount),
+  };
+}
+
+export function recordHostResourcesHistorySample(
+  history: ReadonlyArray<HostResourcesHistoryPoint>,
+  point: HostResourcesHistoryPoint,
+): {
+  readonly history: ReadonlyArray<HostResourcesHistoryPoint>;
+  readonly windows: HostResourcesWindows;
+} {
+  const latest = history.at(-1);
+  const tooSoon =
+    latest !== undefined &&
+    point.sampledAt >= latest.sampledAt &&
+    point.sampledAt - latest.sampledAt < HISTORY_SAMPLE_SPACING_MS;
+  const cutoff = point.sampledAt - HOST_RESOURCES_WINDOW_MS["24h"];
+  const nextHistory = tooSoon
+    ? history
+    : [...history.filter((entry) => entry.sampledAt >= cutoff), point];
+  return {
+    history: nextHistory,
+    windows: {
+      "30m": summarizeWindow(nextHistory, point.sampledAt, HOST_RESOURCES_WINDOW_MS["30m"]),
+      "6h": summarizeWindow(nextHistory, point.sampledAt, HOST_RESOURCES_WINDOW_MS["6h"]),
+      "24h": summarizeWindow(nextHistory, point.sampledAt, HOST_RESOURCES_WINDOW_MS["24h"]),
+    },
+  };
+}
+
+const HISTORY_FILE_NAME = "host-resources-history.json";
+// A crash loses at most this much of the history; a clean stop saves all of it.
+const HISTORY_SAVE_INTERVAL = "5 minutes";
+
+const SavedRatio = Schema.NullOr(Schema.Number);
+const SavedHistory = Schema.Struct({
+  version: Schema.Literal(1),
+  /** One row per sample: sampledAt, cpuUtilization, memoryUsedRatio, diskUsedRatio. */
+  points: Schema.Array(Schema.Tuple([Schema.Number, SavedRatio, SavedRatio, SavedRatio])),
+});
+const decodeSavedHistory = Schema.decodeUnknownEffect(Schema.fromJsonString(SavedHistory));
+
+const savedRatio = (ratio: number | null) =>
+  ratio === null ? null : Math.round(ratio * 10_000) / 10_000;
+
+export function encodeHostResourcesHistory(
+  history: ReadonlyArray<HostResourcesHistoryPoint>,
+): string {
+  return JSON.stringify({
+    version: 1,
+    points: history.map((point) => [
+      point.sampledAt,
+      savedRatio(point.cpuUtilization),
+      savedRatio(point.memoryUsedRatio),
+      savedRatio(point.diskUsedRatio),
+    ]),
+  });
+}
+
+/** Keeps the last 24h. A clock set back since the save leaves samples from the future; they go too. */
+export const decodeHostResourcesHistory = (text: string, now: number) =>
+  decodeSavedHistory(text).pipe(
+    Effect.map(({ points }) =>
+      points
+        .map(
+          ([
+            sampledAt,
+            cpuUtilization,
+            memoryUsedRatio,
+            diskUsedRatio,
+          ]): HostResourcesHistoryPoint => ({
+            sampledAt,
+            cpuUtilization,
+            memoryUsedRatio,
+            diskUsedRatio,
+          }),
+        )
+        .filter(
+          (point) =>
+            point.sampledAt <= now && point.sampledAt >= now - HOST_RESOURCES_WINDOW_MS["24h"],
+        )
+        .toSorted((left, right) => left.sampledAt - right.sampledAt),
+    ),
+    Effect.orElseSucceed((): ReadonlyArray<HostResourcesHistoryPoint> => []),
+  );
 
 /** Up to about an eighth coarser, so ordinary growth does not push an update every sample. */
 function roundCoarsely(bytes: number): number {
@@ -321,8 +523,13 @@ function cgroupNumber(text: string, pattern: RegExp): number | null {
   return value === undefined ? null : Number(value);
 }
 
-const make = Effect.fn("makeHostResources")(function* () {
+interface MakeHostResourcesOptions {
+  readonly enableBackgroundSampling?: boolean;
+}
+
+const make = Effect.fn("makeHostResources")(function* (options?: MakeHostResourcesOptions) {
   const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
   const platform = yield* HostProcess.Platform;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const agentScope = yield* AgentScope.AgentScope;
@@ -337,6 +544,26 @@ const make = Effect.fn("makeHostResources")(function* () {
     readonly at: number;
     readonly usage: ReadonlyMap<string, number>;
   } | null>(null);
+  const historyPath = path.join(config.stateDir, HISTORY_FILE_NAME);
+  // The history survives a restart or an update; the time the server was down stays empty.
+  const savedHistory = options?.enableBackgroundSampling
+    ? yield* fs.readFileString(historyPath).pipe(
+        Effect.flatMap((text) =>
+          Effect.flatMap(Clock.currentTimeMillis, (now) => decodeHostResourcesHistory(text, now)),
+        ),
+        Effect.orElseSucceed((): ReadonlyArray<HostResourcesHistoryPoint> => []),
+      )
+    : [];
+  const history = yield* Ref.make(savedHistory);
+  const saveHistory = Ref.get(history).pipe(
+    Effect.flatMap((points) =>
+      writeFileStringAtomically({
+        filePath: historyPath,
+        contents: encodeHostResourcesHistory(points),
+      }),
+    ),
+    Effect.catchCause((cause) => Effect.logDebug("could not save host resources history", cause)),
+  );
 
   const readFile = (path: string) => fs.readFileString(path).pipe(Effect.orElseSucceed(() => ""));
 
@@ -668,14 +895,49 @@ const make = Effect.fn("makeHostResources")(function* () {
       );
     }
     const disk = yield* diskSpace;
+    const clampedAvailableMemoryBytes = Math.min(
+      totalMemoryBytes,
+      Math.max(0, availableMemoryBytes),
+    );
+    const memoryUsedRatio =
+      totalMemoryBytes > 0
+        ? Math.min(
+            1,
+            Math.max(0, (totalMemoryBytes - clampedAvailableMemoryBytes) / totalMemoryBytes),
+          )
+        : null;
+    const diskFreeBytes = disk?.free ?? null;
+    const diskTotalBytes = disk?.total ?? null;
+    const diskUsedRatio =
+      diskFreeBytes !== null && diskTotalBytes !== null && diskTotalBytes > 0
+        ? Math.min(
+            1,
+            Math.max(
+              0,
+              (diskTotalBytes - Math.min(diskTotalBytes, Math.max(0, diskFreeBytes))) /
+                diskTotalBytes,
+            ),
+          )
+        : null;
+    const sampledAt = DateTime.toEpochMillis(yield* DateTime.now);
+    const windows = yield* Ref.modify(history, (current) => {
+      const updated = recordHostResourcesHistorySample(current, {
+        sampledAt,
+        cpuUtilization,
+        memoryUsedRatio,
+        diskUsedRatio,
+      });
+      return [updated.windows, updated.history] as const;
+    });
     return {
-      sampledAt: DateTime.toEpochMillis(yield* DateTime.now),
+      sampledAt,
       cpuUtilization,
       cpuCount,
-      availableMemoryBytes: Math.min(totalMemoryBytes, Math.max(0, availableMemoryBytes)),
+      availableMemoryBytes: clampedAvailableMemoryBytes,
       totalMemoryBytes,
-      diskFreeBytes: disk?.free ?? null,
-      diskTotalBytes: disk?.total ?? null,
+      diskFreeBytes,
+      diskTotalBytes,
+      windows,
     };
   });
 
@@ -694,7 +956,29 @@ const make = Effect.fn("makeHostResources")(function* () {
   const readPressure = Stream.runHead(pressure).pipe(
     Effect.map((latest) => (latest._tag === "Some" ? latest.value : CALM_HOST_PRESSURE)),
   );
+  if (options?.enableBackgroundSampling) {
+    yield* Effect.sleep(BACKGROUND_SAMPLE_INTERVAL).pipe(
+      Effect.andThen(
+        Effect.repeat(
+          // Untraced: it runs for as long as the server does, also while nobody listens.
+          Cache.get(cache, "host").pipe(
+            Effect.withTracerEnabled(false),
+            Effect.catchDefect(() => Effect.void),
+            Effect.ignore,
+          ),
+          Schedule.spaced(BACKGROUND_SAMPLE_INTERVAL),
+        ),
+      ),
+      Effect.forkScoped,
+    );
+    yield* saveHistory.pipe(
+      Effect.delay(HISTORY_SAVE_INTERVAL),
+      Effect.repeat(Schedule.spaced(HISTORY_SAVE_INTERVAL)),
+      Effect.forkScoped,
+    );
+    yield* Effect.addFinalizer(() => saveHistory);
+  }
   return HostResources.of({ read: Cache.get(cache, "host"), pressure, readPressure });
 });
 
-export const layer = Layer.effect(HostResources, make());
+export const layer = Layer.effect(HostResources, make({ enableBackgroundSampling: true }));

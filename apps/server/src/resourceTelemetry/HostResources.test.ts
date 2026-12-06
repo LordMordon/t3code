@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
@@ -114,6 +115,7 @@ const linuxHost = (files: Record<string, ReadonlyArray<string>>) => {
         Layer.succeed(HostProcess.Platform, "linux"),
         NativeTelemetryClient.layerTest(),
         layerConfig,
+        Path.layer,
         Layer.succeed(
           ChildProcessSpawner.ChildProcessSpawner,
           ChildProcessSpawner.make(() => Effect.die("HostResources spawned on linux")),
@@ -179,6 +181,27 @@ describe("HostResources.layer", () => {
       assert.strictEqual(snapshot.cpuCount, 8);
       assert.closeTo(snapshot.cpuUtilization ?? Number.NaN, 0.25, 1e-9);
       assert.strictEqual(snapshot.availableMemoryBytes, 2 * GiB);
+      assert.strictEqual(snapshot.windows?.["30m"].sampleCount, 1);
+      assert.closeTo(snapshot.windows?.["30m"].cpuUtilization ?? Number.NaN, 0.25, 1e-9);
+      assert.closeTo(snapshot.windows?.["30m"].memoryUsedRatio ?? Number.NaN, 0.5, 1e-9);
+      assert.closeTo(snapshot.windows?.["30m"].diskUsedRatio ?? Number.NaN, 0.5, 1e-9);
+    }).pipe(Effect.provide(linuxHost(unlimitedCgroup))),
+  );
+
+  it.effect("accumulates background window samples every 30s in HostResources.layer", () =>
+    Effect.gen(function* () {
+      setup(0.2);
+      // Background sampler waits 30s before its first sample (which takes 200ms).
+      yield* TestClock.adjust("30 seconds");
+      yield* TestClock.adjust("200 millis");
+      // The next background sample, 30s later, is the second one kept.
+      host.busy = 0.8;
+      yield* TestClock.adjust("31 seconds");
+      const snapshot = yield* read;
+
+      assert.strictEqual(snapshot.windows?.["30m"].sampleCount, 2);
+      assert.closeTo(snapshot.windows?.["30m"].cpuUtilization ?? Number.NaN, 0.5, 1e-6);
+      assert.closeTo(snapshot.windows?.["30m"].peakCpuUtilization ?? Number.NaN, 0.8, 1e-6);
     }).pipe(Effect.provide(linuxHost(unlimitedCgroup))),
   );
 });
@@ -394,6 +417,7 @@ const layerDarwin = (memoryPressureLevel: Effect.Effect<number | null>) =>
         Layer.succeed(HostProcess.Platform, "darwin"),
         FileSystem.layerNoop({}),
         layerConfig,
+        Path.layer,
         // Under pressure a new process may never start, so sampling must not spawn one.
         Layer.succeed(
           ChildProcessSpawner.ChildProcessSpawner,
@@ -421,5 +445,237 @@ describe("HostResources pressure on macOS", () => {
         "none",
       ]);
     }).pipe(Effect.provide(layerDarwin(answersOnce(4)))),
+  );
+});
+
+describe("recordHostResourcesHistorySample", () => {
+  const MIN = 60 * 1_000;
+  const HOUR = 60 * MIN;
+
+  it("filters 30m, 6h, and 24h windows, computes averages and peaks, and evicts samples older than 24h", () => {
+    let history: ReadonlyArray<HostResources.HostResourcesHistoryPoint> = [];
+    const push = (point: HostResources.HostResourcesHistoryPoint) => {
+      const result = HostResources.recordHostResourcesHistorySample(history, point);
+      history = result.history;
+      return result.windows;
+    };
+
+    // t = 0: evicted once t reaches 25h
+    push({ sampledAt: 0, cpuUtilization: 0.1, memoryUsedRatio: 0.2, diskUsedRatio: 0.5 });
+    // t = 10h: inside 24h only at t = 25h
+    push({ sampledAt: 10 * HOUR, cpuUtilization: 0.4, memoryUsedRatio: 0.5, diskUsedRatio: 0.6 });
+    // t = 22h: inside 6h and 24h at t = 25h
+    push({ sampledAt: 22 * HOUR, cpuUtilization: 0.6, memoryUsedRatio: 0.7, diskUsedRatio: 0.7 });
+    // t = 24h45m: inside 30m, 6h, and 24h at t = 25h
+    push({
+      sampledAt: 24 * HOUR + 45 * MIN,
+      cpuUtilization: 0.8,
+      memoryUsedRatio: 0.9,
+      diskUsedRatio: 0.8,
+    });
+    // t = 25h: current sample
+    const windows = push({
+      sampledAt: 25 * HOUR,
+      cpuUtilization: 1.0,
+      memoryUsedRatio: 0.5,
+      diskUsedRatio: 0.9,
+    });
+
+    expect(history.map((point) => point.sampledAt)).toEqual([
+      10 * HOUR,
+      22 * HOUR,
+      24 * HOUR + 45 * MIN,
+      25 * HOUR,
+    ]);
+
+    expect(windows["30m"].sampleCount).toBe(2);
+    expect(windows["30m"].cpuUtilization).toBeCloseTo(0.9, 9);
+    expect(windows["30m"].peakCpuUtilization).toBeCloseTo(1.0, 9);
+    expect(windows["30m"].memoryUsedRatio).toBeCloseTo(0.7, 9);
+    expect(windows["30m"].peakMemoryUsedRatio).toBeCloseTo(0.9, 9);
+    expect(windows["30m"].diskUsedRatio).toBeCloseTo(0.85, 9);
+    expect(windows["30m"].peakDiskUsedRatio).toBeCloseTo(0.9, 9);
+
+    expect(windows["6h"].sampleCount).toBe(3);
+    expect(windows["6h"].cpuUtilization).toBeCloseTo((0.6 + 0.8 + 1.0) / 3, 9);
+    expect(windows["6h"].peakCpuUtilization).toBeCloseTo(1.0, 9);
+    expect(windows["6h"].memoryUsedRatio).toBeCloseTo((0.7 + 0.9 + 0.5) / 3, 9);
+    expect(windows["6h"].peakMemoryUsedRatio).toBeCloseTo(0.9, 9);
+    expect(windows["6h"].diskUsedRatio).toBeCloseTo((0.7 + 0.8 + 0.9) / 3, 9);
+    expect(windows["6h"].peakDiskUsedRatio).toBeCloseTo(0.9, 9);
+
+    expect(windows["24h"].sampleCount).toBe(4);
+    expect(windows["24h"].cpuUtilization).toBeCloseTo((0.4 + 0.6 + 0.8 + 1.0) / 4, 9);
+    expect(windows["24h"].peakCpuUtilization).toBeCloseTo(1.0, 9);
+    expect(windows["24h"].memoryUsedRatio).toBeCloseTo((0.5 + 0.7 + 0.9 + 0.5) / 4, 9);
+    expect(windows["24h"].peakMemoryUsedRatio).toBeCloseTo(0.9, 9);
+    expect(windows["24h"].diskUsedRatio).toBeCloseTo((0.6 + 0.7 + 0.8 + 0.9) / 4, 9);
+    expect(windows["24h"].peakDiskUsedRatio).toBeCloseTo(0.9, 9);
+  });
+
+  it("handles null metrics without skewing averages and keeps one sample per 30s", () => {
+    const s1 = HostResources.recordHostResourcesHistorySample([], {
+      sampledAt: 1_000,
+      cpuUtilization: null,
+      memoryUsedRatio: 0.4,
+      diskUsedRatio: null,
+    });
+    const allNullBuckets = Array.from({ length: 30 }, () => null);
+    const rightmostMemoryBuckets = [...Array.from({ length: 29 }, () => null), 40];
+    expect(s1.windows["30m"]).toEqual({
+      sampleCount: 1,
+      cpuUtilization: null,
+      peakCpuUtilization: null,
+      memoryUsedRatio: 0.4,
+      peakMemoryUsedRatio: 0.4,
+      diskUsedRatio: null,
+      peakDiskUsedRatio: null,
+      bucketCount: 30,
+      bucketDurationMs: 60_000,
+      cpuBuckets: allNullBuckets,
+      memoryBuckets: rightmostMemoryBuckets,
+      diskBuckets: allNullBuckets,
+    });
+
+    const s2 = HostResources.recordHostResourcesHistorySample(s1.history, {
+      sampledAt: 31_000,
+      cpuUtilization: 0.2,
+      memoryUsedRatio: 0.6,
+      diskUsedRatio: null,
+    });
+    expect(s2.windows["30m"].sampleCount).toBe(2);
+    expect(s2.windows["30m"].cpuUtilization).toBeCloseTo(0.2, 9);
+    expect(s2.windows["30m"].peakCpuUtilization).toBeCloseTo(0.2, 9);
+    expect(s2.windows["30m"].memoryUsedRatio).toBeCloseTo(0.5, 9);
+    expect(s2.windows["30m"].peakMemoryUsedRatio).toBeCloseTo(0.6, 9);
+    expect(s2.windows["30m"].diskUsedRatio).toBeNull();
+    expect(s2.windows["30m"].peakDiskUsedRatio).toBeNull();
+
+    // A listening client samples every 5s; those must not outweigh the 30s background samples.
+    const s3 = HostResources.recordHostResourcesHistorySample(s2.history, {
+      sampledAt: 36_000,
+      cpuUtilization: 1,
+      memoryUsedRatio: 1,
+      diskUsedRatio: 1,
+    });
+    expect(s3.history).toBe(s2.history);
+    expect(s3.windows["30m"].sampleCount).toBe(2);
+    expect(s3.windows["30m"].cpuUtilization).toBeCloseTo(0.2, 9);
+  });
+
+  it("places samples into 30 chronological buckets per window, averages within buckets, and marks gaps as null", () => {
+    const now = 24 * HOUR;
+    const window30Start = now - 30 * MIN;
+    let history: ReadonlyArray<HostResources.HostResourcesHistoryPoint> = [];
+    const push = (point: HostResources.HostResourcesHistoryPoint) => {
+      const result = HostResources.recordHostResourcesHistorySample(history, point);
+      history = result.history;
+      return result.windows;
+    };
+
+    // Oldest boundary of 24h window -> bucket 0 in 24h
+    push({ sampledAt: 0, cpuUtilization: 0.15, memoryUsedRatio: 0.25, diskUsedRatio: 0.5 });
+    // Oldest boundary of 6h window (18h) -> bucket 0 in 6h
+    push({
+      sampledAt: 18 * HOUR,
+      cpuUtilization: 0.35,
+      memoryUsedRatio: 0.45,
+      diskUsedRatio: 0.55,
+    });
+    // Oldest boundary of 30m window -> bucket 0 in 30m
+    push({
+      sampledAt: window30Start,
+      cpuUtilization: 0.1,
+      memoryUsedRatio: 0.2,
+      diskUsedRatio: 0.6,
+    });
+    // Two samples inside bucket 15 of 30m (offset 15m00s and 15m30s); a third 15s later is too soon to keep
+    push({
+      sampledAt: window30Start + 15 * MIN,
+      cpuUtilization: 0.2,
+      memoryUsedRatio: 0.4,
+      diskUsedRatio: 0.7,
+    });
+    push({
+      sampledAt: window30Start + 15 * MIN + 30_000,
+      cpuUtilization: 0.8,
+      memoryUsedRatio: 0.6,
+      diskUsedRatio: 0.8,
+    });
+    push({
+      sampledAt: window30Start + 15 * MIN + 45_000,
+      cpuUtilization: null,
+      memoryUsedRatio: 0.8,
+      diskUsedRatio: null,
+    });
+    // Rightmost sample at `now` -> always lands in bucket 29
+    const windows = push({
+      sampledAt: now,
+      cpuUtilization: 0.914,
+      memoryUsedRatio: 0.856,
+      diskUsedRatio: 0.9,
+    });
+
+    expect(windows["30m"].bucketCount).toBe(30);
+    expect(windows["30m"].bucketDurationMs).toBe(60_000);
+    expect(windows["6h"].bucketCount).toBe(30);
+    expect(windows["6h"].bucketDurationMs).toBe(720_000);
+    expect(windows["24h"].bucketCount).toBe(30);
+    expect(windows["24h"].bucketDurationMs).toBe(2_880_000);
+
+    expect(windows["30m"].cpuBuckets).toHaveLength(30);
+    expect(windows["30m"].memoryBuckets).toHaveLength(30);
+    expect(windows["30m"].diskBuckets).toHaveLength(30);
+
+    // 30m: bucket 0 (oldest), bucket 15 (averaged ignoring null), bucket 29 (newest), gaps are null
+    expect(windows["30m"].cpuBuckets?.[0]).toBe(10);
+    expect(windows["30m"].cpuBuckets?.[1]).toBeNull();
+    expect(windows["30m"].cpuBuckets?.[14]).toBeNull();
+    expect(windows["30m"].cpuBuckets?.[15]).toBe(50);
+    expect(windows["30m"].cpuBuckets?.[16]).toBeNull();
+    expect(windows["30m"].cpuBuckets?.[28]).toBeNull();
+    expect(windows["30m"].cpuBuckets?.[29]).toBe(91);
+
+    expect(windows["30m"].memoryBuckets?.[0]).toBe(20);
+    expect(windows["30m"].memoryBuckets?.[15]).toBe(50);
+    expect(windows["30m"].memoryBuckets?.[29]).toBe(86);
+
+    expect(windows["30m"].diskBuckets?.[0]).toBe(60);
+    expect(windows["30m"].diskBuckets?.[15]).toBe(75);
+    expect(windows["30m"].diskBuckets?.[29]).toBe(90);
+
+    // 6h: 18h lands in bucket 0, 24h lands in bucket 29, middle gaps are null
+    expect(windows["6h"].cpuBuckets?.[0]).toBe(35);
+    expect(windows["6h"].cpuBuckets?.[1]).toBeNull();
+    expect(windows["6h"].cpuBuckets?.[29]).toBe(91);
+
+    // 24h: t=0 -> bucket 0, t=18h -> bucket floor(18*60/48)=22, t=23h30m..24h all fall in final 48m bucket 29
+    // avg((0.1 + 0.2 + 0.8 + 0.914) / 4) = 0.5035 -> 50
+    expect(windows["24h"].cpuBuckets?.[0]).toBe(15);
+    expect(windows["24h"].cpuBuckets?.[1]).toBeNull();
+    expect(windows["24h"].cpuBuckets?.[22]).toBe(35);
+    expect(windows["24h"].cpuBuckets?.[29]).toBe(50);
+  });
+
+  it.effect("restores a saved history without samples older than 24h or from the future", () =>
+    Effect.gen(function* () {
+      const now = 30 * HOUR;
+      const point = (sampledAt: number): HostResources.HostResourcesHistoryPoint => ({
+        sampledAt,
+        cpuUtilization: 0.123456,
+        memoryUsedRatio: null,
+        diskUsedRatio: 0.5,
+      });
+      const saved = HostResources.encodeHostResourcesHistory([
+        point(5 * HOUR),
+        point(29 * HOUR),
+        point(31 * HOUR),
+      ]);
+
+      expect(yield* HostResources.decodeHostResourcesHistory(saved, now)).toEqual([
+        { ...point(29 * HOUR), cpuUtilization: 0.1235 },
+      ]);
+      expect(yield* HostResources.decodeHostResourcesHistory("{ torn write", now)).toEqual([]);
+    }),
   );
 });

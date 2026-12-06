@@ -1807,7 +1807,7 @@ export function createServerEnvironmentAtoms<R, E>(
       execute: (input: EnvironmentRpcInput<typeof WS_METHODS.serverGetHostResources>) =>
         request(WS_METHODS.serverGetHostResources, input).pipe(Effect.timeout("5 seconds")),
     }),
-    /** The same snapshot, refreshed while a thread's details card shows machine load. */
+    /** The same snapshot, refreshed while a details card or the system usage page shows it. */
     liveHostResources: createEnvironmentQueryAtomFamily(runtime, {
       label: "environment-data:server:live-host-resources",
       idleTtlMs: 0,

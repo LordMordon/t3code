@@ -381,6 +381,23 @@ export function CommandPalette(props: {
         run: () => openSettings(navigation, "SettingsUsage"),
       },
       {
+        key: "system",
+        kind: "action",
+        title: gt({ context: "command, opens system usage dashboard" })`System usage`,
+        searchTerms: [
+          "system",
+          "cpu",
+          "ram",
+          "memory",
+          "disk",
+          "load",
+          "resources",
+          "host",
+          "machine",
+        ],
+        run: () => openSettings(navigation, "SettingsSystem"),
+      },
+      {
         key: "archive",
         kind: "action",
         title: gt`Archived threads`,

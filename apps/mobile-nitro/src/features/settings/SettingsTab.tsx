@@ -13,6 +13,7 @@ import { NavigationBar } from "../../ui/NavigationBar.tsx";
 import { HomeScreen } from "../home/HomeScreen.tsx";
 import { IssuesScreen } from "../issues/IssuesScreen.tsx";
 import { PullRequestsScreen } from "../pull-requests/PullRequestsScreen.tsx";
+import { SystemUsageScreen } from "../system/SystemUsageScreen.tsx";
 import { UsageAccountScreen } from "../usage/UsageAccountScreen.tsx";
 import { UsageScreen } from "../usage/UsageScreen.tsx";
 import {
@@ -311,6 +312,12 @@ export function SettingsTab() {
         component={UsageScreen}
         getId={() => "OverflowUsage"}
         options={{ title: m(msg({ context: "navigation tab, provider usage limits" })`Usage`) }}
+      />
+      <SettingsStack.Screen
+        name="OverflowSystem"
+        component={SystemUsageScreen}
+        getId={() => "OverflowSystem"}
+        options={{ title: m(msg("System usage")) }}
       />
       <SettingsStack.Screen
         name="UsageAccount"

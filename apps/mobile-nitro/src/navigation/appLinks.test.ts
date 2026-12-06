@@ -67,6 +67,7 @@ describe("parseAppLink", () => {
       kind: "settings",
       screen: { name: "Diagnostics" },
     });
+    expect(parseAppLink("t3nitro://settings/system")).toEqual({ kind: "system" });
   });
 
   it("parses workflow runs and all thread sub-routes", () => {

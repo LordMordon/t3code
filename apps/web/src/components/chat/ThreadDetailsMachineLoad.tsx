@@ -61,6 +61,7 @@ export function ThreadDetailsMachineLoad({
           fill={snapshot.cpuUtilization === null ? null : percent(snapshot.cpuUtilization)}
           tone={cpuTone}
           muted
+          linkTo="/system"
           value={
             snapshot.cpuUtilization === null
               ? gt`Unavailable`
@@ -87,6 +88,7 @@ export function ThreadDetailsMachineLoad({
           }
           tone={toneOf(pressure?.memory)}
           muted
+          linkTo="/system"
           value={`${formatBytes(usedMemory)} / ${formatBytes(snapshot.totalMemoryBytes)}`}
           tooltip={
             <span className="text-foreground">
@@ -102,6 +104,7 @@ export function ThreadDetailsMachineLoad({
             fill={percent((diskTotal - diskFree) / diskTotal)}
             tone={toneOf(pressure?.disk)}
             muted
+            linkTo="/system"
             value={gt`${{ free: formatBytes(diskFree) }} free`}
             tooltip={
               <span className="text-foreground">

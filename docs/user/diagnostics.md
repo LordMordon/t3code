@@ -12,6 +12,13 @@ Configure under **Settings → Maintenance** (per environment):
 - **Provider update checks**: Enables checking for newer provider CLIs and updated model catalogs.
 - **Artifacts and logs / Delete now**: Manage disk cleanup ([Storage cleanup](./project-settings.md#storage-cleanup)) and database compaction ([Reclaim database space](./background-service.md#reclaim-database-space)).
 
+## System usage
+
+Click **System usage** in the sidebar (next to **Usage**), press `mod+alt+u` (web/desktop outside terminals), or open **System** on mobile to see CPU, memory, and disk load for every connected environment, plus one combined **All hosts** card.
+
+- The small bar and the percentage are the load right now. The segmented bar is the history for the selected timeframe (**30m**, **6h**, or **24h**), oldest on the left.
+- Each environment records its own history while its server runs and keeps it across restarts. Time the server was not running stays empty.
+
 ## Diagnostics view
 
 Open **Settings → Maintenance → Diagnostics** (select an environment) to inspect:

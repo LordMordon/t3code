@@ -390,6 +390,18 @@ export function openAppLink(link: AppLink): void {
     case "usage":
       container.navigate("Tabs", { screen: hasTab("UsageTab") ? "UsageTab" : "SettingsTab" });
       return;
+    case "system":
+      if (hasTab("SystemTab")) {
+        container.navigate("Tabs", { screen: "SystemTab" });
+      } else {
+        showDetailInTab(
+          "SettingsTab",
+          { name: "OverflowSystem" },
+          [],
+          (route) => route.name === "OverflowSystem",
+        );
+      }
+      return;
     case "workflows":
       selectForgeList("workflows");
       container.navigate("Tabs", {

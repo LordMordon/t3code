@@ -1,4 +1,10 @@
-import { ArrowLeftIcon, ArrowRightIcon, ChartNoAxesColumnIcon, SettingsIcon } from "lucide-react";
+import {
+  ActivityIcon,
+  ArrowLeftIcon,
+  ArrowRightIcon,
+  ChartNoAxesColumnIcon,
+  SettingsIcon,
+} from "lucide-react";
 import type { ReactNode } from "react";
 import { T, useGT } from "gt-react";
 import { memo } from "react";
@@ -14,6 +20,7 @@ import {
   type HistoryDirection,
 } from "../../navigationHistory";
 import { primaryServerKeybindingsAtom } from "../../state/server";
+import { connectedWorstHostPressureAtom } from "../../state/systemUsage";
 import { cn } from "../../lib/utils";
 import { useIssuesSupported, usePullRequestsSupported } from "../../state/environments";
 import { T3Wordmark } from "../T3Wordmark";
@@ -206,10 +213,12 @@ function SidebarBrandMark({ onBackdrop }: { onBackdrop: boolean }) {
 function SidebarUtilityItem({
   icon,
   label,
+  indicatorTone = null,
   onClick,
 }: {
   icon: ReactNode;
   label: string;
+  indicatorTone?: "warning" | "error" | null;
   onClick: () => void;
 }) {
   return (
@@ -222,7 +231,31 @@ function SidebarUtilityItem({
         }
         label={label}
       />
+      {indicatorTone !== null ? (
+        <span
+          aria-hidden
+          className={cn(
+            "pointer-events-none absolute top-1.5 right-1.5 size-1.5 rounded-full",
+            indicatorTone === "error" ? "bg-error" : "bg-warning",
+          )}
+        />
+      ) : null}
     </SidebarMenuItem>
+  );
+}
+
+function SidebarSystemUsageItem({ onClick }: { onClick: () => void }) {
+  const gt = useGT();
+  const worstPressure = useAtomValue(connectedWorstHostPressureAtom);
+  const indicatorTone =
+    worstPressure === "severe" ? "error" : worstPressure === "elevated" ? "warning" : null;
+  return (
+    <SidebarUtilityItem
+      icon={<ActivityIcon />}
+      label={gt`System usage`}
+      indicatorTone={indicatorTone}
+      onClick={onClick}
+    />
   );
 }
 
@@ -263,6 +296,11 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
       setOpenMobile(false);
     }
     void navigate({ to: "/usage" });
+  };
+
+  const handleSystemUsageClick = () => {
+    closeMobileSidebar();
+    void navigate({ to: "/system" });
   };
 
   const handleBackClick = () => {
@@ -308,6 +346,9 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
               label={gt`Usage`}
               onClick={handleUsageClick}
             />
+          ) : null}
+          {!hiddenEntries.includes("system") ? (
+            <SidebarSystemUsageItem onClick={handleSystemUsageClick} />
           ) : null}
         </>
       )}

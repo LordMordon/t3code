@@ -1251,7 +1251,8 @@ const WsServerGetProcessDiagnosticsRpc = Rpc.make(WS_METHODS.serverGetProcessDia
 });
 
 const WsServerGetHostResourcesRpc = Rpc.make(WS_METHODS.serverGetHostResources, {
-  payload: Schema.Struct({}),
+  /** `history` adds the 30m/6h/24h windows; they are ten times the size of the live sample. */
+  payload: Schema.Struct({ history: Schema.optionalKey(Schema.Boolean) }),
   success: HostResourcesSnapshot,
   error: EnvironmentAuthorizationError,
 });

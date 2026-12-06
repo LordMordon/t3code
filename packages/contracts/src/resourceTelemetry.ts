@@ -92,6 +92,32 @@ export function hostPressureCulprit(
   return pressure.heaviestAgents.find((agent) => agent.threadId === threadId) ?? null;
 }
 
+export const HostResourcesWindowKey = Schema.Literals(["30m", "6h", "24h"]);
+export type HostResourcesWindowKey = typeof HostResourcesWindowKey.Type;
+
+export const HostResourcesWindowSummary = Schema.Struct({
+  sampleCount: NonNegativeInt,
+  cpuUtilization: Schema.NullOr(Schema.Number),
+  peakCpuUtilization: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+  memoryUsedRatio: Schema.NullOr(Schema.Number),
+  peakMemoryUsedRatio: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+  diskUsedRatio: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+  peakDiskUsedRatio: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+  bucketCount: Schema.optionalKey(PositiveInt),
+  bucketDurationMs: Schema.optionalKey(PositiveInt),
+  cpuBuckets: Schema.optionalKey(Schema.Array(Schema.NullOr(Schema.Number))),
+  memoryBuckets: Schema.optionalKey(Schema.Array(Schema.NullOr(Schema.Number))),
+  diskBuckets: Schema.optionalKey(Schema.Array(Schema.NullOr(Schema.Number))),
+});
+export type HostResourcesWindowSummary = typeof HostResourcesWindowSummary.Type;
+
+export const HostResourcesWindows = Schema.Struct({
+  "30m": HostResourcesWindowSummary,
+  "6h": HostResourcesWindowSummary,
+  "24h": HostResourcesWindowSummary,
+});
+export type HostResourcesWindows = typeof HostResourcesWindows.Type;
+
 export const HostResourcesSnapshot = Schema.Struct({
   sampledAt: NonNegativeInt,
   cpuUtilization: Schema.NullOr(Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 1 }))),
@@ -101,6 +127,7 @@ export const HostResourcesSnapshot = Schema.Struct({
   /** Absent from older servers. */
   diskFreeBytes: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
   diskTotalBytes: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
+  windows: Schema.optionalKey(HostResourcesWindows),
 });
 export type HostResourcesSnapshot = typeof HostResourcesSnapshot.Type;
 

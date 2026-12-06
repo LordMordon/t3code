@@ -409,6 +409,23 @@ function CommandPaletteContent() {
         run: () => openAppLink({ kind: "usage" }),
       },
       {
+        key: "system",
+        kind: "action",
+        title: m(msg({ context: "command, opens system usage dashboard" })`System usage`),
+        searchTerms: [
+          "system",
+          "cpu",
+          "ram",
+          "memory",
+          "disk",
+          "load",
+          "resources",
+          "host",
+          "machine",
+        ],
+        run: () => openAppLink({ kind: "system" }),
+      },
+      {
         key: "archive",
         kind: "action",
         title: m(msg("Archived threads")),
